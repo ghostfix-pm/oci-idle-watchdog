@@ -90,9 +90,11 @@ from oci_watchdog.server import WatchdogService, make_handler  # noqa: E402
 class FakeMonitoringClient:
     def __init__(self, series_by_metric: dict[str, list[tuple[datetime, float]]]) -> None:
         self.series_by_metric = series_by_metric
+        self.queries: list[str] = []
 
     def summarize_metrics_data(self, compartment_id: str, summarize_metrics_data_details):
         query = summarize_metrics_data_details.query
+        self.queries.append(query)
         metric_name = query.split("[", 1)[0]
         pts = self.series_by_metric.get(metric_name, [])
         dps = [SimpleNamespace(timestamp=ts, value=val) for ts, val in pts]
@@ -149,7 +151,7 @@ class ComputeMonitorTests(unittest.TestCase):
 
     def test_a1_all_below_20_for_7_days_triggers_at_risk(self) -> None:
         inst = self._make_instance()
-        # 4 Gbps = 500 MB/s -> 1% network is 5 MB/s = 18e9 bytes/hr; 100 KB/hr is ~0%
+        # 4 Gbps = 500 MB/s -> 100 KB/s (50 KB/s in + 50 KB/s out) is 0.02%
         client = FakeMonitoringClient(
             {
                 "CpuUtilization": _hourly_series(self.now, 7, 5.0),
@@ -164,7 +166,25 @@ class ComputeMonitorTests(unittest.TestCase):
         self.assertGreaterEqual(report.consecutive_idle_days, 7)
         self.assertAlmostEqual(report.cpu_p95 or 0, 5.0)
         self.assertAlmostEqual(report.memory_p95 or 0, 12.0)
-        self.assertLess(report.network_pct or 100, 1.0)
+        self.assertAlmostEqual(report.network_pct or 0, 0.02, places=3)
+        self.assertTrue(any(".rate()" in q for q in client.queries))
+
+    def test_a1_network_rate_at_or_above_20_is_not_idle(self) -> None:
+        inst = self._make_instance(bw=2.0)
+        # 2 Gbps = 250 MB/s -> 25 MB/s in + 25 MB/s out = 50 MB/s = 20.0%
+        client = FakeMonitoringClient(
+            {
+                "CpuUtilization": _hourly_series(self.now, 7, 4.0),
+                "MemoryUtilization": _hourly_series(self.now, 7, 5.0),
+                "NetworksBytesIn": _hourly_series(self.now, 7, 25_000_000.0),
+                "NetworksBytesOut": _hourly_series(self.now, 7, 25_000_000.0),
+            }
+        )
+        report = evaluate_instance_idle(inst, client, self.cfg, now=self.now)
+        self.assertAlmostEqual(report.network_pct or 0, 20.0, places=3)
+        self.assertFalse(report.at_risk)
+        self.assertFalse(report.early_warning)
+        self.assertEqual(report.consecutive_idle_days, 0)
 
     def test_a1_memory_above_20_is_not_idle(self) -> None:
         inst = self._make_instance()

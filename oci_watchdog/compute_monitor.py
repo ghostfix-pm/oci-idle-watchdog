@@ -114,18 +114,18 @@ def _fetch_network_points(
     start_time: datetime,
     end_time: datetime,
 ) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, float]]]:
-    """Query NetworksBytesIn/Out, falling back to NetworkBytesIn/Out if needed."""
+    """Query NetworksBytesIn/Out rate (bytes/sec), falling back to NetworkBytesIn/Out."""
     in_pts = _extract_datapoints(
         monitoring_client,
         compartment_id,
-        f'NetworksBytesIn[1h]{{resourceId="{instance_id}"}}.sum()',
+        f'NetworksBytesIn[1h]{{resourceId="{instance_id}"}}.rate()',
         start_time,
         end_time,
     )
     out_pts = _extract_datapoints(
         monitoring_client,
         compartment_id,
-        f'NetworksBytesOut[1h]{{resourceId="{instance_id}"}}.sum()',
+        f'NetworksBytesOut[1h]{{resourceId="{instance_id}"}}.rate()',
         start_time,
         end_time,
     )
@@ -133,14 +133,14 @@ def _fetch_network_points(
         in_pts = _extract_datapoints(
             monitoring_client,
             compartment_id,
-            f'NetworkBytesIn[1h]{{resourceId="{instance_id}"}}.sum()',
+            f'NetworkBytesIn[1h]{{resourceId="{instance_id}"}}.rate()',
             start_time,
             end_time,
         )
         out_pts = _extract_datapoints(
             monitoring_client,
             compartment_id,
-            f'NetworkBytesOut[1h]{{resourceId="{instance_id}"}}.sum()',
+            f'NetworkBytesOut[1h]{{resourceId="{instance_id}"}}.rate()',
             start_time,
             end_time,
         )
@@ -206,44 +206,40 @@ def evaluate_instance_idle(
     # Group hourly samples by UTC date for daily breakdown & consecutive-day tracking
     daily_cpu: dict[str, list[float]] = defaultdict(list)
     daily_mem: dict[str, list[float]] = defaultdict(list)
-    daily_net_bytes: dict[str, float] = defaultdict(float)
-    hourly_net_bytes: dict[datetime, float] = defaultdict(float)
+    hourly_net_bps: dict[datetime, float] = defaultdict(float)
 
     for ts, val in cpu_pts:
         daily_cpu[ts.strftime("%Y-%m-%d")].append(val)
     for ts, val in mem_pts:
         daily_mem[ts.strftime("%Y-%m-%d")].append(val)
     for ts, val in in_pts:
-        daily_net_bytes[ts.strftime("%Y-%m-%d")] += val
-        hourly_net_bytes[ts] += val
+        hourly_net_bps[ts] += max(0.0, val)
     for ts, val in out_pts:
-        daily_net_bytes[ts.strftime("%Y-%m-%d")] += val
-        hourly_net_bytes[ts] += val
+        hourly_net_bps[ts] += max(0.0, val)
 
-    if bw_gbps and bw_gbps > 0 and hourly_net_bytes:
-        total_bytes = sum(hourly_net_bytes.values())
-        total_seconds = max(3600, len(hourly_net_bytes) * 3600)
-        avg_bps = (total_bytes * 8.0) / total_seconds
-        report.network_pct = (avg_bps / (bw_gbps * 1e9)) * 100.0
+    daily_net_rates: dict[str, list[float]] = defaultdict(list)
+    for ts, bytes_per_sec in sorted(hourly_net_bps.items()):
+        daily_net_rates[ts.strftime("%Y-%m-%d")].append(bytes_per_sec)
+
+    if bw_gbps and bw_gbps > 0 and hourly_net_bps:
+        avg_bytes_per_sec = sum(hourly_net_bps.values()) / len(hourly_net_bps)
+        report.network_pct = ((avg_bytes_per_sec * 8.0) / (bw_gbps * 1e9)) * 100.0
     elif not bw_gbps:
         report.notes.append("Could not determine NIC bandwidth for network utilization %.")
-    elif not hourly_net_bytes:
+    elif not hourly_net_bps:
         report.notes.append("Network bytes metric missing; network utilization % unavailable.")
 
-    all_dates = sorted(set(daily_cpu) | set(daily_mem) | set(daily_net_bytes))
+    all_dates = sorted(set(daily_cpu) | set(daily_mem) | set(daily_net_rates))
     breakdown: list[DailyUtilization] = []
     for day in all_dates:
         d_cpu = percentile(daily_cpu.get(day, []), 95.0)
         d_mem = percentile(daily_mem.get(day, []), 95.0)
-        d_bytes = daily_net_bytes.get(day)
+        day_rates = daily_net_rates.get(day, [])
+        d_bytes = sum(day_rates) * 3600.0 if day_rates else None
         d_net_pct: float | None = None
-        if d_bytes is not None and bw_gbps and bw_gbps > 0:
-            hours_in_day = max(
-                1,
-                sum(1 for ts in hourly_net_bytes if ts.strftime("%Y-%m-%d") == day),
-            )
-            d_bps = (d_bytes * 8.0) / (hours_in_day * 3600)
-            d_net_pct = (d_bps / (bw_gbps * 1e9)) * 100.0
+        if day_rates and bw_gbps and bw_gbps > 0:
+            avg_day_bytes_per_sec = sum(day_rates) / len(day_rates)
+            d_net_pct = ((avg_day_bytes_per_sec * 8.0) / (bw_gbps * 1e9)) * 100.0
 
         day_idle = _is_idle_metrics(
             cpu_p95=d_cpu,

@@ -400,7 +400,7 @@ class ServerTests(unittest.TestCase):
                     "report": {"errors": []},
                     "notification": {"should_send": False, "kind": "none", "sent": False},
                 }
-                with patch("oci_watchdog.server.run_check", return_value=fake_result):
+                with patch("oci_watchdog.runner.run_check", return_value=fake_result):
                     with urllib.request.urlopen(
                         f"http://127.0.0.1:{port}/run?token=top-secret&dry_run=true"
                     ) as resp:

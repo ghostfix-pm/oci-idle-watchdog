@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .config import WatchdogConfig
-from .runner import run_check
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +31,8 @@ class WatchdogService:
     ) -> dict[str, Any]:
         with self._lock:
             try:
+                from .runner import run_check
+
                 result = run_check(
                     self.cfg,
                     dry_run=dry_run,

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from .config import WatchdogConfig
+from .runner import run_check
+
+logger = logging.getLogger(__name__)
+
+
+class WatchdogService:
+    """Thread-safe coordinator for HTTP triggers and optional background loop."""
+
+    def __init__(self, cfg: WatchdogConfig) -> None:
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self.last_result: dict[str, Any] | None = None
+        self.last_error: str | None = None
+
+    def execute_check(
+        self,
+        dry_run: bool = False,
+        force_notify: bool = False,
+        force_weekly: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            try:
+                result = run_check(
+                    self.cfg,
+                    dry_run=dry_run,
+                    force_notify=force_notify,
+                    force_weekly=force_weekly,
+                )
+                self.last_result = result
+                self.last_error = None
+                return result
+            except Exception as exc:
+                logger.exception("Watchdog run failed")
+                self.last_error = str(exc)
+                raise
+
+    def start_scheduler(self) -> threading.Thread | None:
+        if not self.cfg.scheduler_enabled:
+            return None
+
+        interval_seconds = self.cfg.check_interval_hours * 3600
+
+        def _loop() -> None:
+            logger.info(
+                "Background scheduler started (interval=%sh)", self.cfg.check_interval_hours
+            )
+            while True:
+                try:
+                    self.execute_check()
+                except Exception:
+                    pass
+                time.sleep(interval_seconds)
+
+        thread = threading.Thread(target=_loop, name="watchdog-scheduler", daemon=True)
+        thread.start()
+        return thread
+
+
+def make_handler(service: WatchdogService) -> type[BaseHTTPRequestHandler]:
+    class WatchdogHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _is_authorized(self, query: dict[str, list[str]]) -> bool:
+            secret = service.cfg.cron_secret
+            if not secret:
+                return True
+            auth = self.headers.get("Authorization", "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            token = (query.get("token") or [""])[0]
+            return hmac.compare_digest(bearer, secret) or hmac.compare_digest(token, secret)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+
+            if parsed.path in {"/", "/health"}:
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "scheduler_enabled": service.cfg.scheduler_enabled,
+                        "notify_mode": service.cfg.notify_mode,
+                    },
+                )
+                return
+
+            if parsed.path == "/status":
+                if not self._is_authorized(query):
+                    self._send_json(401, {"error": "Unauthorized"})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "last_result": service.last_result,
+                        "last_error": service.last_error,
+                    },
+                )
+                return
+
+            if parsed.path == "/run":
+                self._handle_run(query)
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            if parsed.path == "/run":
+                self._handle_run(query)
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def _handle_run(self, query: dict[str, list[str]]) -> None:
+            if not self._is_authorized(query):
+                self._send_json(401, {"error": "Unauthorized"})
+                return
+
+            mode = ((query.get("mode") or [""])[0]).strip().lower()
+            dry_run = ((query.get("dry_run") or ["false"])[0]).strip().lower() == "true"
+            force_weekly = mode == "weekly"
+            force_notify = mode == "force"
+
+            try:
+                result = service.execute_check(
+                    dry_run=dry_run,
+                    force_notify=force_notify,
+                    force_weekly=force_weekly,
+                )
+                self._send_json(200, result)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def log_message(self, format: str, *args: Any) -> None:
+            logger.info("%s - %s", self.address_string(), format % args)
+
+    return WatchdogHandler
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    cfg = WatchdogConfig.from_env()
+    service = WatchdogService(cfg)
+    service.start_scheduler()
+
+    server = ThreadingHTTPServer(("0.0.0.0", cfg.port), make_handler(service))
+    logger.info("Listening on 0.0.0.0:%d", cfg.port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Shutting down server")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

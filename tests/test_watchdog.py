@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import types
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+def _install_oci_stub() -> None:
+    if "oci" in sys.modules:
+        return
+
+    oci_mod = types.ModuleType("oci")
+    config_mod = types.ModuleType("oci.config")
+    config_mod.DEFAULT_LOCATION = "~/.oci/config"
+    config_mod.validate_config = lambda cfg: None
+    config_mod.from_file = lambda file_location=None, profile_name="DEFAULT": {}
+
+    monitoring_mod = types.ModuleType("oci.monitoring")
+    monitoring_models = types.ModuleType("oci.monitoring.models")
+
+    class SummarizeMetricsDataDetails:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    monitoring_models.SummarizeMetricsDataDetails = SummarizeMetricsDataDetails
+    monitoring_mod.models = monitoring_models
+    monitoring_mod.MonitoringClient = object
+
+    core_mod = types.ModuleType("oci.core")
+    core_mod.ComputeClient = object
+
+    identity_mod = types.ModuleType("oci.identity")
+    identity_mod.IdentityClient = object
+
+    identity_domains_mod = types.ModuleType("oci.identity_domains")
+    identity_domains_mod.IdentityDomainsClient = object
+
+    audit_mod = types.ModuleType("oci.audit")
+    audit_mod.AuditClient = object
+
+    pagination_mod = types.ModuleType("oci.pagination")
+    pagination_mod.list_call_get_all_results = lambda fn, **kwargs: fn(**kwargs)
+
+    oci_mod.config = config_mod
+    oci_mod.monitoring = monitoring_mod
+    oci_mod.core = core_mod
+    oci_mod.identity = identity_mod
+    oci_mod.identity_domains = identity_domains_mod
+    oci_mod.audit = audit_mod
+    oci_mod.pagination = pagination_mod
+
+    sys.modules["oci"] = oci_mod
+    sys.modules["oci.config"] = config_mod
+    sys.modules["oci.monitoring"] = monitoring_mod
+    sys.modules["oci.monitoring.models"] = monitoring_models
+    sys.modules["oci.core"] = core_mod
+    sys.modules["oci.identity"] = identity_mod
+    sys.modules["oci.identity_domains"] = identity_domains_mod
+    sys.modules["oci.audit"] = audit_mod
+    sys.modules["oci.pagination"] = pagination_mod
+
+
+_install_oci_stub()
+
+from oci_watchdog.account_monitor import check_account_activity  # noqa: E402
+from oci_watchdog.compute_monitor import evaluate_instance_idle  # noqa: E402
+from oci_watchdog.config import WatchdogConfig, resolve_private_key  # noqa: E402
+from oci_watchdog.models import AccountActivityReport, InstanceIdleReport, WatchdogReport  # noqa: E402
+from oci_watchdog.notifier import (  # noqa: E402
+    decide_notification,
+    format_telegram_message,
+    update_state_after_notify,
+)
+from oci_watchdog.server import WatchdogService, make_handler  # noqa: E402
+
+
+class FakeMonitoringClient:
+    def __init__(self, series_by_metric: dict[str, list[tuple[datetime, float]]]) -> None:
+        self.series_by_metric = series_by_metric
+
+    def summarize_metrics_data(self, compartment_id: str, summarize_metrics_data_details):
+        query = summarize_metrics_data_details.query
+        metric_name = query.split("[", 1)[0]
+        pts = self.series_by_metric.get(metric_name, [])
+        dps = [SimpleNamespace(timestamp=ts, value=val) for ts, val in pts]
+        return SimpleNamespace(data=[SimpleNamespace(aggregated_datapoints=dps)] if dps else [])
+
+
+def _hourly_series(
+    end_time: datetime, days: int, value: float
+) -> list[tuple[datetime, float]]:
+    start = end_time - timedelta(days=days)
+    total_hours = days * 24
+    return [(start + timedelta(hours=h), value) for h in range(total_hours)]
+
+
+class ConfigTests(unittest.TestCase):
+    def test_resolve_private_key_from_b64_and_literal_newlines(self) -> None:
+        pem = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
+        cfg_b64 = WatchdogConfig(oci_private_key_b64=base64.b64encode(pem.encode()).decode())
+        self.assertEqual(resolve_private_key(cfg_b64), pem + "\n")
+
+        cfg_esc = WatchdogConfig(
+            oci_private_key="-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"
+        )
+        self.assertEqual(resolve_private_key(cfg_esc), pem + "\n")
+
+    def test_from_env_parses_weekday_and_thresholds(self) -> None:
+        env = {
+            "WEEKLY_SUMMARY_DAY": "monday",
+            "IDLE_CPU_P95_THRESHOLD": "15.5",
+            "NOTIFY_MODE": "alerts_and_weekly",
+            "OCI_COMPARTMENT_OCIDS": "ocid1.comp.a, ocid1.comp.b",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = WatchdogConfig.from_env()
+        self.assertEqual(cfg.weekly_summary_day, 0)
+        self.assertEqual(cfg.idle_cpu_p95_threshold, 15.5)
+        self.assertEqual(cfg.oci_compartment_ocids, ["ocid1.comp.a", "ocid1.comp.b"])
+
+
+class ComputeMonitorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+        self.cfg = WatchdogConfig()
+
+    def _make_instance(self, shape: str = "VM.Standard.A1.Flex", bw: float = 4.0, state: str = "RUNNING"):
+        return SimpleNamespace(
+            id="ocid1.instance.oc1..test",
+            display_name="arm-node-1",
+            shape=shape,
+            lifecycle_state=state,
+            compartment_id="ocid1.tenancy.oc1..root",
+            shape_config=SimpleNamespace(networking_bandwidth_in_gbps=bw, ocpus=4),
+        )
+
+    def test_a1_all_below_20_for_7_days_triggers_at_risk(self) -> None:
+        inst = self._make_instance()
+        # 4 Gbps = 500 MB/s -> 1% network is 5 MB/s = 18e9 bytes/hr; 100 KB/hr is ~0%
+        client = FakeMonitoringClient(
+            {
+                "CpuUtilization": _hourly_series(self.now, 7, 5.0),
+                "MemoryUtilization": _hourly_series(self.now, 7, 12.0),
+                "NetworksBytesIn": _hourly_series(self.now, 7, 50_000.0),
+                "NetworksBytesOut": _hourly_series(self.now, 7, 50_000.0),
+            }
+        )
+        report = evaluate_instance_idle(inst, client, self.cfg, now=self.now)
+        self.assertTrue(report.at_risk)
+        self.assertFalse(report.early_warning)
+        self.assertGreaterEqual(report.consecutive_idle_days, 7)
+        self.assertAlmostEqual(report.cpu_p95 or 0, 5.0)
+        self.assertAlmostEqual(report.memory_p95 or 0, 12.0)
+        self.assertLess(report.network_pct or 100, 1.0)
+
+    def test_a1_memory_above_20_is_not_idle(self) -> None:
+        inst = self._make_instance()
+        client = FakeMonitoringClient(
+            {
+                "CpuUtilization": _hourly_series(self.now, 7, 4.0),
+                "MemoryUtilization": _hourly_series(self.now, 7, 35.0),
+                "NetworksBytesIn": _hourly_series(self.now, 7, 10_000.0),
+                "NetworksBytesOut": _hourly_series(self.now, 7, 10_000.0),
+            }
+        )
+        report = evaluate_instance_idle(inst, client, self.cfg, now=self.now)
+        self.assertFalse(report.at_risk)
+        self.assertFalse(report.early_warning)
+        self.assertEqual(report.consecutive_idle_days, 0)
+
+    def test_e2_micro_early_warning_without_memory_metric(self) -> None:
+        inst = self._make_instance(shape="VM.Standard.E2.1.Micro", bw=0.48)
+        # 5 recent idle days, 2 earlier active days
+        cpu = _hourly_series(self.now - timedelta(days=5), 2, 40.0) + _hourly_series(self.now, 5, 3.0)
+        net = _hourly_series(self.now, 7, 5_000.0)
+        client = FakeMonitoringClient(
+            {
+                "CpuUtilization": cpu,
+                "NetworkBytesIn": net,
+                "NetworkBytesOut": net,
+            }
+        )
+        report = evaluate_instance_idle(inst, client, self.cfg, now=self.now)
+        self.assertFalse(report.at_risk)
+        self.assertTrue(report.early_warning)
+        self.assertEqual(report.consecutive_idle_days, 5)
+
+    def test_stopped_instance_reports_note(self) -> None:
+        inst = self._make_instance(state="STOPPED")
+        report = evaluate_instance_idle(inst, FakeMonitoringClient({}), self.cfg, now=self.now)
+        self.assertFalse(report.at_risk)
+        self.assertIn("STOPPED", report.notes[0])
+
+
+class AccountMonitorTests(unittest.TestCase):
+    def test_identity_domains_warning_threshold(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+        cfg = WatchdogConfig(account_warn_days=21, account_idle_limit_days=30)
+        login_dt = (now - timedelta(days=23)).isoformat()
+
+        fake_user = SimpleNamespace(
+            user_name="admin@example.com",
+            ocid="ocid1.user.oc1..u1",
+            id="u1",
+            urn_ietf_params_scim_schemas_oracle_idcs_extension_user_state_user=SimpleNamespace(
+                last_successful_login_date=login_dt
+            ),
+        )
+        fake_id_client = SimpleNamespace(
+            list_domains=lambda **kwargs: SimpleNamespace(
+                data=[SimpleNamespace(display_name="Default", url="https://idcs-123.identity.oraclecloud.com")]
+            )
+        )
+        fake_domains_client = SimpleNamespace(
+            list_users=lambda **kwargs: SimpleNamespace(
+                data=SimpleNamespace(resources=[fake_user]),
+                has_next_page=False,
+                next_page=None,
+            )
+        )
+
+        with (
+            patch("oci_watchdog.account_monitor.oci.identity.IdentityClient", return_value=fake_id_client),
+            patch(
+                "oci_watchdog.account_monitor.oci.identity_domains.IdentityDomainsClient",
+                return_value=fake_domains_client,
+            ),
+        ):
+            report = check_account_activity(
+                {"tenancy": "ocid1.tenancy.oc1..t1", "user": "ocid1.user.oc1..u1"},
+                cfg,
+                now=now,
+            )
+
+        self.assertEqual(report.source, "identity_domains")
+        self.assertTrue(report.warning)
+        self.assertFalse(report.at_risk)
+        self.assertAlmostEqual(report.days_since_login or 0, 23.0, places=2)
+
+    def test_audit_fallback_detects_at_risk_when_no_login_in_30d(self) -> None:
+        now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+        cfg = WatchdogConfig(account_warn_days=21, account_idle_limit_days=30)
+        fake_id_client = SimpleNamespace(list_domains=lambda **kwargs: SimpleNamespace(data=[]))
+        fake_audit_client = SimpleNamespace(list_events=lambda **kwargs: SimpleNamespace(data=[]))
+
+        with (
+            patch("oci_watchdog.account_monitor.oci.identity.IdentityClient", return_value=fake_id_client),
+            patch("oci_watchdog.account_monitor.oci.audit.AuditClient", return_value=fake_audit_client),
+        ):
+            report = check_account_activity(
+                {"tenancy": "ocid1.tenancy.oc1..t1", "user": "ocid1.user.oc1..u1"},
+                cfg,
+                now=now,
+            )
+
+        self.assertEqual(report.source, "audit")
+        self.assertTrue(report.at_risk)
+        self.assertIsNone(report.last_login_at)
+
+
+class NotifierTests(unittest.TestCase):
+    def _healthy_report(self, when: datetime) -> WatchdogReport:
+        return WatchdogReport(
+            checked_at=when,
+            instances=[
+                InstanceIdleReport(
+                    instance_id="ocid1.instance.1",
+                    display_name="ampere-box",
+                    shape="VM.Standard.A1.Flex",
+                    lifecycle_state="RUNNING",
+                    compartment_id="ocid1.tenancy.1",
+                    is_arm_a1=True,
+                    networking_bandwidth_gbps=4.0,
+                    lookback_days=7,
+                    cpu_p95=28.5,
+                    memory_p95=45.0,
+                    network_pct=1.2,
+                    consecutive_idle_days=0,
+                    evaluated_days=7,
+                )
+            ],
+            account=AccountActivityReport(
+                source="identity_domains",
+                username="furia@example.com",
+                last_login_at=when - timedelta(days=5),
+                days_since_login=5.0,
+            ),
+        )
+
+    def test_alerts_and_weekly_policy(self) -> None:
+        cfg = WatchdogConfig(
+            notify_mode="alerts_and_weekly",
+            weekly_summary_day=6,  # Sunday
+            weekly_summary_hour_utc=9,
+            weekly_summary_window_hours=6,
+            alert_cooldown_hours=24,
+        )
+        # Monday healthy -> no notification
+        monday = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
+        report = self._healthy_report(monday)
+        should_send, kind = decide_notification(report, cfg, {})
+        self.assertFalse(should_send)
+        self.assertEqual(kind, "none")
+
+        # Sunday 10:00 UTC healthy -> sends weekly summary once
+        sunday = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        sunday_report = self._healthy_report(sunday)
+        should_send, kind = decide_notification(sunday_report, cfg, {})
+        self.assertTrue(should_send)
+        self.assertEqual(kind, "weekly")
+
+        state = update_state_after_notify({}, sunday_report, kind)
+        # Second check 2 hours later on Sunday -> deduped
+        should_send2, _ = decide_notification(
+            self._healthy_report(sunday + timedelta(hours=2)), cfg, state
+        )
+        self.assertFalse(should_send2)
+
+        # Alert on Monday -> sends immediately, then suppressed by cooldown
+        alert_report = self._healthy_report(monday)
+        alert_report.instances[0].at_risk = True
+        should_send3, kind3 = decide_notification(alert_report, cfg, state)
+        self.assertTrue(should_send3)
+        self.assertEqual(kind3, "alert")
+
+        state2 = update_state_after_notify(state, alert_report, "alert")
+        should_send4, _ = decide_notification(
+            alert_report, cfg, state2
+        )
+        self.assertFalse(should_send4)
+
+    def test_message_formatting_escapes_html(self) -> None:
+        now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
+        report = self._healthy_report(now)
+        report.instances[0].display_name = "<prod & web>"
+        msg = format_telegram_message(report, kind="weekly")
+        self.assertIn("&lt;prod &amp; web&gt;", msg)
+        self.assertIn("Compute Reclamation", msg)
+        self.assertIn("Abandoned Account Policy", msg)
+
+
+class ServerTests(unittest.TestCase):
+    def test_health_and_authorized_run_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = WatchdogConfig(
+                cron_secret="top-secret",
+                state_file=Path(tmpdir) / "state.json",
+            )
+            service = WatchdogService(cfg)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(service))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health") as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["status"], "ok")
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/run")
+                self.assertEqual(ctx.exception.code, 401)
+                ctx.exception.close()
+
+                fake_result = {
+                    "report": {"errors": []},
+                    "notification": {"should_send": False, "kind": "none", "sent": False},
+                }
+                with patch("oci_watchdog.server.run_check", return_value=fake_result):
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/run?token=top-secret&dry_run=true"
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        data = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(data["notification"]["kind"], "none")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: oci-idle-watchdog
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m oci_watchdog.server
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: OCI_USER_OCID
+        sync: false
+      - key: OCI_TENANCY_OCID
+        sync: false
+      - key: OCI_FINGERPRINT
+        sync: false
+      - key: OCI_REGION
+        sync: false
+      - key: OCI_PRIVATE_KEY_B64
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: CRON_SECRET
+        generateValue: true
+      - key: NOTIFY_MODE
+        value: alerts_and_weekly
+      - key: SCHEDULER_ENABLED
+        value: "false"

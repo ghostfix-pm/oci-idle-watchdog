@@ -46,6 +46,29 @@ class WatchdogService:
                 self.last_error = str(exc)
                 raise
 
+    def trigger_async(
+        self,
+        dry_run: bool = False,
+        force_notify: bool = False,
+        force_weekly: bool = False,
+    ) -> bool:
+        if self._lock.locked():
+            return False
+
+        def _worker() -> None:
+            try:
+                self.execute_check(
+                    dry_run=dry_run,
+                    force_notify=force_notify,
+                    force_weekly=force_weekly,
+                )
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_worker, name="watchdog-async-run", daemon=True)
+        thread.start()
+        return True
+
     def start_scheduler(self) -> threading.Thread | None:
         if not self.cfg.scheduler_enabled:
             return None
@@ -136,8 +159,25 @@ def make_handler(service: WatchdogService) -> type[BaseHTTPRequestHandler]:
 
             mode = ((query.get("mode") or [""])[0]).strip().lower()
             dry_run = ((query.get("dry_run") or ["false"])[0]).strip().lower() == "true"
+            run_async = ((query.get("async") or ["false"])[0]).strip().lower() == "true"
             force_weekly = mode == "weekly"
             force_notify = mode == "force"
+
+            if run_async:
+                started = service.trigger_async(
+                    dry_run=dry_run,
+                    force_notify=force_notify,
+                    force_weekly=force_weekly,
+                )
+                self._send_json(
+                    202,
+                    {
+                        "status": "accepted" if started else "already_running",
+                        "async": True,
+                        "dry_run": dry_run,
+                    },
+                )
+                return
 
             try:
                 result = service.execute_check(

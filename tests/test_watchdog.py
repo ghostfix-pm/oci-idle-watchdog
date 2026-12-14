@@ -407,6 +407,14 @@ class ServerTests(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         data = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(data["notification"]["kind"], "none")
+
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/run?token=top-secret&async=true&dry_run=true"
+                    ) as resp:
+                        self.assertEqual(resp.status, 202)
+                        async_data = json.loads(resp.read().decode("utf-8"))
+                        self.assertIn(async_data["status"], {"accepted", "already_running"})
+                        self.assertTrue(async_data["async"])
             finally:
                 server.shutdown()
                 server.server_close()

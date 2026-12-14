@@ -65,6 +65,7 @@ This repo includes [render.yaml](render.yaml) for **Render Web Service (Free tie
    ```
    with header `Authorization: Bearer <CRON_SECRET>` (or `?token=<CRON_SECRET>&async=true`).
    - `async=true` returns `202 Accepted` immediately and runs the OCI check + Telegram notification in the background (check `/status` afterward for the latest result).
+   - `/run` parameters: `async` and `dry_run` accept `true/false/1/0/yes/no/on/off`, and `mode` accepts `check` (default), `weekly`, or `force`. An unparseable value is answered `400` naming the parameter, instead of being silently read as `false` (a `?dry_run=1` used to send a real Telegram alert).
    - Recommended cadence: **every 6 or 12 hours** (e.g. `0 */12 * * *` UTC).
    - You can test a weekly summary immediately via:
      `GET https://<your-service>.onrender.com/run?token=<CRON_SECRET>&mode=weekly`

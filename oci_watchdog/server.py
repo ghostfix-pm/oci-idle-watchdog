@@ -13,6 +13,42 @@ from .config import WatchdogConfig
 
 logger = logging.getLogger(__name__)
 
+TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+# "" (parameter omitted) is a plain scheduled check.
+RUN_MODES = {"": "check", "check": "check", "weekly": "weekly", "force": "force"}
+
+
+class QueryParameterError(ValueError):
+    """A query parameter was supplied with a value the endpoint cannot honour."""
+
+
+def parse_flag(query: dict[str, list[str]], name: str) -> bool:
+    """Parse a boolean query parameter, refusing values instead of guessing false.
+
+    `?dry_run=1` used to read as False, so a run the caller asked to keep offline sent a
+    real Telegram alert; `?async=1` ran the check synchronously and could hit the HTTP
+    timeout the async mode exists to avoid.
+    """
+    raw = ((query.get(name) or [""])[0]).strip().lower()
+    if not raw:
+        return False
+    if raw in TRUE_VALUES:
+        return True
+    if raw in FALSE_VALUES:
+        return False
+    accepted = ", ".join(sorted(TRUE_VALUES | FALSE_VALUES))
+    raise QueryParameterError(f"{name} must be one of {accepted}; got {raw!r}")
+
+
+def parse_mode(query: dict[str, list[str]]) -> str:
+    raw = ((query.get("mode") or [""])[0]).strip().lower()
+    if raw not in RUN_MODES:
+        accepted = ", ".join(sorted(mode for mode in RUN_MODES if mode))
+        raise QueryParameterError(f"mode must be one of {accepted}; got {raw!r}")
+    return RUN_MODES[raw]
+
+
 
 class WatchdogService:
     """Thread-safe coordinator for HTTP triggers and optional background loop."""
@@ -158,9 +194,14 @@ def make_handler(service: WatchdogService) -> type[BaseHTTPRequestHandler]:
                 self._send_json(401, {"error": "Unauthorized"})
                 return
 
-            mode = ((query.get("mode") or [""])[0]).strip().lower()
-            dry_run = ((query.get("dry_run") or ["false"])[0]).strip().lower() == "true"
-            run_async = ((query.get("async") or ["false"])[0]).strip().lower() == "true"
+            try:
+                mode = parse_mode(query)
+                dry_run = parse_flag(query, "dry_run")
+                run_async = parse_flag(query, "async")
+            except QueryParameterError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
             force_weekly = mode == "weekly"
             force_notify = mode == "force"
 
@@ -175,6 +216,7 @@ def make_handler(service: WatchdogService) -> type[BaseHTTPRequestHandler]:
                     {
                         "status": "accepted" if started else "already_running",
                         "async": True,
+                        "mode": mode,
                         "dry_run": dry_run,
                     },
                 )

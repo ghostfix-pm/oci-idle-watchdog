@@ -84,7 +84,13 @@ from oci_watchdog.notifier import (  # noqa: E402
     format_telegram_message,
     update_state_after_notify,
 )
-from oci_watchdog.server import WatchdogService, make_handler  # noqa: E402
+from oci_watchdog.server import (  # noqa: E402
+    QueryParameterError,
+    WatchdogService,
+    make_handler,
+    parse_flag,
+    parse_mode,
+)
 
 
 class FakeMonitoringClient:
@@ -373,6 +379,97 @@ class NotifierTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
+    def _serve(self, cfg: WatchdogConfig, handler_factory=make_handler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory(WatchdogService(cfg)))
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        return server, server.server_address[1]
+
+    def test_run_rejects_unparseable_trigger_parameters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = WatchdogConfig(
+                cron_secret="top-secret",
+                state_file=Path(tmpdir) / "state.json",
+            )
+            server, port = self._serve(cfg)
+            try:
+                for query, param in (
+                    ("dry_run=maybe", "dry_run"),
+                    ("dry_run=2", "dry_run"),
+                    ("async=maybe", "async"),
+                    ("async=off&dry_run=nope", "dry_run"),
+                    ("mode=weekely", "mode"),
+                    ("mode=alert", "mode"),
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/run?token=top-secret&{query}", data=None
+                        )
+                    self.assertEqual(ctx.exception.code, 400, query)
+                    body = json.loads(ctx.exception.read().decode("utf-8"))
+                    ctx.exception.close()
+                    self.assertIn(param, body["error"])
+
+                # A caller asking for a dry run must never get a real notification.
+                fake_result = {
+                    "report": {"errors": []},
+                    "notification": {"should_send": True, "kind": "alert", "sent": False},
+                }
+                seen: list[dict[str, bool]] = []
+
+                def fake_check(cfg_arg, dry_run=False, force_notify=False, force_weekly=False):
+                    seen.append(
+                        {
+                            "dry_run": dry_run,
+                            "force_notify": force_notify,
+                            "force_weekly": force_weekly,
+                        }
+                    )
+                    return fake_result
+
+                with patch("oci_watchdog.runner.run_check", side_effect=fake_check):
+                    for query, expected in (
+                        ("dry_run=1", {"dry_run": True, "force_notify": False, "force_weekly": False}),
+                        ("dry_run=yes", {"dry_run": True, "force_notify": False, "force_weekly": False}),
+                        ("dry_run=true", {"dry_run": True, "force_notify": False, "force_weekly": False}),
+                        ("dry_run=0", {"dry_run": False, "force_notify": False, "force_weekly": False}),
+                        ("mode=weekly", {"dry_run": False, "force_notify": False, "force_weekly": True}),
+                        ("mode=force", {"dry_run": False, "force_notify": True, "force_weekly": False}),
+                        ("", {"dry_run": False, "force_notify": False, "force_weekly": False}),
+                    ):
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/run?token=top-secret&{query}", data=None
+                        ) as resp:
+                            self.assertEqual(resp.status, 200, query)
+                            resp.read()
+                        self.assertEqual(seen[-1], expected, query)
+
+                    # async=1 is what a cron service actually sends: it must not run in-line.
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/run?token=top-secret&async=1&dry_run=1", data=None
+                    ) as resp:
+                        self.assertEqual(resp.status, 202)
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["mode"], "check")
+                    self.assertTrue(body["dry_run"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_flag_and_mode_parsing(self) -> None:
+        for raw in ("1", "true", "TRUE", " yes ", "on"):
+            self.assertTrue(parse_flag({"dry_run": [raw]}, "dry_run"), raw)
+        for raw in ("0", "false", "no", "off", ""):
+            self.assertFalse(parse_flag({"dry_run": [raw]}, "dry_run"), raw)
+        self.assertFalse(parse_flag({}, "dry_run"))
+        with self.assertRaises(QueryParameterError):
+            parse_flag({"async": ["2"]}, "async")
+
+        self.assertEqual(parse_mode({}), "check")
+        self.assertEqual(parse_mode({"mode": [" Weekly "]}), "weekly")
+        with self.assertRaises(QueryParameterError) as ctx:
+            parse_mode({"mode": ["summary"]})
+        self.assertIn("weekly", str(ctx.exception))
+
     def test_health_and_authorized_run_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = WatchdogConfig(

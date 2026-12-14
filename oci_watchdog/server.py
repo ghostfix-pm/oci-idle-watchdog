@@ -243,7 +243,13 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
-    cfg = WatchdogConfig.from_env()
+    try:
+        cfg = WatchdogConfig.from_env()
+    except ValueError as exc:
+        # Answer before the server listens: a typo in an env var must not leave a
+        # service that looks healthy and never checks anything.
+        logger.error("Configuration error: %s", exc)
+        raise SystemExit(2) from None
     service = WatchdogService(cfg)
     service.start_scheduler()
 

@@ -23,7 +23,12 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
 
-    cfg = WatchdogConfig.from_env(args.env_file)
+    try:
+        cfg = WatchdogConfig.from_env(args.env_file)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
     result = run_check(
         cfg,
         dry_run=args.dry_run,

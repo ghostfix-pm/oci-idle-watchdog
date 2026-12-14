@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import os
 import sys
@@ -80,6 +82,7 @@ from oci_watchdog.compute_monitor import evaluate_instance_idle  # noqa: E402
 from oci_watchdog.config import WatchdogConfig, resolve_private_key  # noqa: E402
 from oci_watchdog.models import AccountActivityReport, InstanceIdleReport, WatchdogReport  # noqa: E402
 from oci_watchdog.notifier import (  # noqa: E402
+    _in_weekly_window,
     decide_notification,
     format_telegram_message,
     update_state_after_notify,
@@ -138,6 +141,46 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.weekly_summary_day, 0)
         self.assertEqual(cfg.idle_cpu_p95_threshold, 15.5)
         self.assertEqual(cfg.oci_compartment_ocids, ["ocid1.comp.a", "ocid1.comp.b"])
+
+    def test_bad_numeric_env_names_the_variable(self) -> None:
+        for name, value in (
+            ("IDLE_LOOKBACK_DAYS", "7d"),
+            ("IDLE_CPU_P95_THRESHOLD", "abc"),
+            ("PORT", "80o"),
+            ("WEEKLY_SUMMARY_HOUR_UTC", "nine"),
+        ):
+            with patch.dict(os.environ, {name: value}, clear=True):
+                with self.assertRaises(ValueError) as ctx:
+                    WatchdogConfig.from_env()
+            self.assertIn(name, str(ctx.exception), value)
+            self.assertIn(value, str(ctx.exception), value)
+
+    def test_out_of_range_env_is_refused(self) -> None:
+        for name, value in (
+            ("IDLE_CPU_P95_THRESHOLD", "150"),
+            ("IDLE_NETWORK_THRESHOLD", "200"),
+            ("WEEKLY_SUMMARY_HOUR_UTC", "24"),
+            ("WEEKLY_SUMMARY_HOUR_UTC", "-3"),
+            ("WEEKLY_SUMMARY_WINDOW_HOURS", "0"),
+            ("IDLE_LOOKBACK_DAYS", "0"),
+            ("IDLE_EARLY_WARN_DAYS", "9"),
+            ("ACCOUNT_WARN_DAYS", "45"),
+            ("CHECK_INTERVAL_HOURS", "0"),
+            ("ALERT_COOLDOWN_HOURS", "-9"),
+            ("PORT", "70000"),
+        ):
+            with patch.dict(os.environ, {name: value}, clear=True):
+                with self.assertRaises(ValueError) as ctx:
+                    WatchdogConfig.from_env()
+            self.assertIn(name, str(ctx.exception), value)
+
+    def test_threshold_above_100_cannot_mark_everything_idle(self) -> None:
+        # 150% used to be accepted, which makes every instance look idle on that metric.
+        with patch.dict(os.environ, {"IDLE_CPU_P95_THRESHOLD": "150"}, clear=True):
+            with self.assertRaises(ValueError):
+                WatchdogConfig.from_env()
+        with patch.dict(os.environ, {"IDLE_CPU_P95_THRESHOLD": "100"}, clear=True):
+            self.assertEqual(WatchdogConfig.from_env().idle_cpu_p95_threshold, 100.0)
 
 
 class ComputeMonitorTests(unittest.TestCase):
@@ -470,6 +513,34 @@ class NotifierTests(unittest.TestCase):
             alert_report, cfg, state2
         )
         self.assertFalse(should_send4)
+
+    def test_weekly_window_crosses_midnight(self) -> None:
+        cfg = WatchdogConfig(
+            weekly_summary_day=6,  # Sunday
+            weekly_summary_hour_utc=22,
+            weekly_summary_window_hours=6,
+        )
+        sunday = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        monday = sunday + timedelta(days=1)
+        sunday_hours = [h for h in range(24) if _in_weekly_window(sunday.replace(hour=h), cfg)]
+        monday_hours = [h for h in range(24) if _in_weekly_window(monday.replace(hour=h), cfg)]
+        # 22:00-03:59 UTC, i.e. four of the six hours land on the next calendar day.
+        self.assertEqual(sunday_hours, [22, 23])
+        self.assertEqual(monday_hours, [0, 1, 2, 3])
+        # Off-window day and hour stay silent.
+        self.assertFalse(_in_weekly_window(datetime(2026, 12, 15, 1, tzinfo=timezone.utc), cfg))
+        self.assertFalse(_in_weekly_window(monday.replace(hour=4), cfg))
+
+    def test_cli_reports_a_bad_env_var_and_exits_2(self) -> None:
+        from oci_watchdog.__main__ import main as cli_main
+
+        with patch.dict(os.environ, {"IDLE_LOOKBACK_DAYS": "7d"}, clear=True):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                code = cli_main(["--dry-run"])
+        self.assertEqual(code, 2)
+        self.assertIn("IDLE_LOOKBACK_DAYS", buf.getvalue())
+        self.assertIn("7d", buf.getvalue())
 
     def test_message_formatting_escapes_html(self) -> None:
         now = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)

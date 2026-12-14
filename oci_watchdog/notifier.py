@@ -142,11 +142,14 @@ def _parse_iso(raw: str | None) -> datetime | None:
 
 def _in_weekly_window(now: datetime, cfg: WatchdogConfig) -> bool:
     utc_now = now.astimezone(timezone.utc)
-    if utc_now.weekday() != cfg.weekly_summary_day:
+    window = max(1, cfg.weekly_summary_window_hours)
+    offset = (utc_now.hour - cfg.weekly_summary_hour_utc) % 24
+    if offset >= window:
         return False
-    start_hour = cfg.weekly_summary_hour_utc
-    end_hour = start_hour + max(1, cfg.weekly_summary_window_hours)
-    return start_hour <= utc_now.hour < end_hour
+    # A window that starts late in the day runs past midnight, so the hours after 00:00
+    # belong to the previous day's window: attribute them to the hour it started.
+    window_start = utc_now - timedelta(hours=offset)
+    return window_start.weekday() == cfg.weekly_summary_day
 
 
 def decide_notification(

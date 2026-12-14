@@ -35,6 +35,25 @@ class InstanceIdleReport:
     daily_breakdown: list[DailyUtilization] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
+    @property
+    def verdict(self) -> str:
+        """What the 7-day rule concluded: at_risk | early_warning | ok | unknown | not_running.
+
+        `unknown` is a state of its own: the instance is running but at least one metric the
+        rule needs (CPU, NIC bandwidth, memory on A1) could not be read, so it can be neither
+        cleared nor flagged. Folding it into "ok" reported a green instance that may well be
+        reclaimed.
+        """
+        if self.at_risk:
+            return "at_risk"
+        if self.early_warning:
+            return "early_warning"
+        if self.lifecycle_state != "RUNNING":
+            return "not_running"
+        if self.cpu_p95 is None or self.network_pct is None or (self.is_arm_a1 and self.memory_p95 is None):
+            return "unknown"
+        return "ok"
+
 
 @dataclass(slots=True)
 class AccountActivityReport:
@@ -74,4 +93,7 @@ class WatchdogReport:
                 return {k: _convert(v) for k, v in obj.items()}
             return obj
 
-        return _convert(asdict(self))
+        payload = _convert(asdict(self))
+        for item, inst in zip(payload.get("instances", []), self.instances):
+            item["verdict"] = inst.verdict
+        return payload

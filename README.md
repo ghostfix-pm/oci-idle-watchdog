@@ -8,6 +8,7 @@ Monitors your Oracle Cloud Infrastructure (OCI) Always Free tenancy and sends **
    - **Network utilization** `< 20%` (`NetworksBytesIn` + `NetworksBytesOut` vs `shape_config.networking_bandwidth_in_gbps`)
    - **Memory utilization (95th percentile)** `< 20%` (`MemoryUtilization`, enforced for Ampere `A1` shapes)
    - Also sends an early warning after `IDLE_EARLY_WARN_DAYS` (default: `4`) consecutive idle days.
+   - Each instance is reported as 🟢 OK, 🟡 WARNING, 🔴 AT RISK, or ⚪ UNKNOWN. ⚪ UNKNOWN means the instance is running but a metric the rule needs could not be read (no agent metrics at all, no NIC bandwidth for the shape, or no `MemoryUtilization` on Ampere `A1`), so it can be neither cleared nor flagged - the note under it names the missing metric.
 
 2. **Abandoned Account Policy (30-Day Rule)**
    Tracks your last **interactive OCI Console sign-in** (using OCI **Identity Domains** `lastSuccessfulLoginDate` first, falling back to **Audit API** `InteractiveLogin` / `FederatedInteractiveLoginAttempt` events) and warns you after `ACCOUNT_WARN_DAYS` (default: `21` days) so you can sign in manually before the 30-day mark.

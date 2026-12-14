@@ -145,7 +145,7 @@ class ComputeMonitorTests(unittest.TestCase):
         self.now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
         self.cfg = WatchdogConfig()
 
-    def _make_instance(self, shape: str = "VM.Standard.A1.Flex", bw: float = 4.0, state: str = "RUNNING"):
+    def _make_instance(self, shape: str = "VM.Standard.A1.Flex", bw: float | None = 4.0, state: str = "RUNNING"):
         return SimpleNamespace(
             id="ocid1.instance.oc1..test",
             display_name="arm-node-1",
@@ -229,6 +229,109 @@ class ComputeMonitorTests(unittest.TestCase):
         report = evaluate_instance_idle(inst, FakeMonitoringClient({}), self.cfg, now=self.now)
         self.assertFalse(report.at_risk)
         self.assertIn("STOPPED", report.notes[0])
+
+    def test_undecidable_metrics_report_unknown_not_ok(self) -> None:
+        idle = {
+            "CpuUtilization": _hourly_series(self.now, 7, 0.4),
+            "MemoryUtilization": _hourly_series(self.now, 7, 3.0),
+            "NetworksBytesIn": _hourly_series(self.now, 7, 1_000.0),
+            "NetworksBytesOut": _hourly_series(self.now, 7, 1_000.0),
+        }
+
+        # An AMD flex shape whose shape_config carries no bandwidth: the rule cannot judge it.
+        unknown_bw = evaluate_instance_idle(
+            self._make_instance(shape="VM.Standard.E4.Flex", bw=None),
+            FakeMonitoringClient(dict(idle)),
+            self.cfg,
+            now=self.now,
+        )
+        self.assertFalse(unknown_bw.at_risk)
+        self.assertEqual(unknown_bw.evaluated_days, 0)
+        self.assertEqual(unknown_bw.verdict, "unknown")
+        self.assertTrue(any("NIC bandwidth" in note for note in unknown_bw.notes))
+        badge_line = [
+            line
+            for line in format_telegram_message(WatchdogReport(checked_at=self.now, instances=[unknown_bw])).splitlines()
+            if "arm-node-1" in line
+        ]
+        self.assertTrue(badge_line and "UNKNOWN" in badge_line[0], badge_line)
+
+        # No agent metrics at all: also unjudgeable, not "OK".
+        silent = evaluate_instance_idle(
+            self._make_instance(shape="VM.Standard.E2.1.Micro", bw=0.48),
+            FakeMonitoringClient({}),
+            self.cfg,
+            now=self.now,
+        )
+        self.assertEqual(silent.verdict, "unknown")
+
+        # Ampere A1 without the memory metric: the 7-day rule requires it.
+        no_mem = evaluate_instance_idle(
+            self._make_instance(),
+            FakeMonitoringClient(
+                {k: v for k, v in idle.items() if k != "MemoryUtilization"}
+            ),
+            self.cfg,
+            now=self.now,
+        )
+        self.assertEqual(no_mem.verdict, "unknown")
+
+        # Fully measured and busy: the only case that earns 🟢 OK.
+        busy = evaluate_instance_idle(
+            self._make_instance(),
+            FakeMonitoringClient(
+                {
+                    "CpuUtilization": _hourly_series(self.now, 7, 40.0),
+                    "MemoryUtilization": _hourly_series(self.now, 7, 55.0),
+                    "NetworksBytesIn": _hourly_series(self.now, 7, 5_000_000.0),
+                    "NetworksBytesOut": _hourly_series(self.now, 7, 5_000_000.0),
+                }
+            ),
+            self.cfg,
+            now=self.now,
+        )
+        self.assertEqual(busy.verdict, "ok")
+
+        # The verdict travels in the JSON payload used by /status.
+        self.assertEqual(
+            WatchdogReport(checked_at=self.now, instances=[unknown_bw]).to_dict()["instances"][0]["verdict"],
+            "unknown",
+        )
+
+    def test_partial_newest_day_does_not_reset_the_idle_streak(self) -> None:
+        inst = self._make_instance(shape="VM.Standard.A1.Flex", bw=4.0)
+        client = FakeMonitoringClient(
+            {
+                "CpuUtilization": _hourly_series(self.now, 7, 0.5),
+                "MemoryUtilization": _hourly_series(self.now, 7, 2.0),
+                # Network samples stop a day short, so today cannot be judged yet.
+                "NetworksBytesIn": _hourly_series(self.now - timedelta(days=1), 7, 100.0),
+                "NetworksBytesOut": _hourly_series(self.now - timedelta(days=1), 7, 100.0),
+            }
+        )
+        report = evaluate_instance_idle(inst, client, self.cfg, now=self.now)
+        self.assertIsNone(report.daily_breakdown[-1].is_idle)
+        self.assertEqual(report.consecutive_idle_days, 7)
+        self.assertTrue(report.at_risk)
+
+    def test_a_gap_inside_the_streak_still_stops_the_count(self) -> None:
+        inst = self._make_instance(shape="VM.Standard.A1.Flex", bw=4.0)
+        busy_day = self.now.date() - timedelta(days=4)
+        cpu = [
+            (ts, 60.0 if ts.date() == busy_day else 0.5)
+            for ts, _ in _hourly_series(self.now, 7, 0.0)
+        ]
+        client = FakeMonitoringClient(
+            {
+                "CpuUtilization": cpu,
+                "MemoryUtilization": _hourly_series(self.now, 7, 2.0),
+                "NetworksBytesIn": _hourly_series(self.now, 7, 100.0),
+                "NetworksBytesOut": _hourly_series(self.now, 7, 100.0),
+            }
+        )
+        report = evaluate_instance_idle(inst, client, self.cfg, now=self.now)
+        self.assertEqual(report.consecutive_idle_days, 4)
+        self.assertFalse(report.at_risk)
 
 
 class AccountMonitorTests(unittest.TestCase):

@@ -22,12 +22,15 @@ def _fmt_pct(value: float | None) -> str:
 
 
 def _status_badge(inst: InstanceIdleReport) -> str:
-    if inst.at_risk:
+    verdict = inst.verdict
+    if verdict == "at_risk":
         return "🔴 AT RISK (7d idle)"
-    if inst.early_warning:
+    if verdict == "early_warning":
         return f"🟡 WARNING ({inst.consecutive_idle_days}d idle)"
-    if inst.lifecycle_state != "RUNNING":
+    if verdict == "not_running":
         return f"⚪ {inst.lifecycle_state}"
+    if verdict == "unknown":
+        return "⚪ UNKNOWN (metrics missing)"
     return "🟢 OK"
 
 

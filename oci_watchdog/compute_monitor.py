@@ -263,8 +263,17 @@ def evaluate_instance_idle(
     report.evaluated_days = sum(1 for d in breakdown if d.is_idle is not None)
 
     consecutive = 0
+    counting_started = False
     for item in reversed(breakdown):
-        if item.is_idle is True:
+        if item.is_idle is None:
+            # The newest day is often still partial (one metric has no sample yet): skip it
+            # so a thin today cannot zero a real streak. A hole *inside* the streak still
+            # stops the count, since the days after it are not provably consecutive.
+            if counting_started:
+                break
+            continue
+        counting_started = True
+        if item.is_idle:
             consecutive += 1
         else:
             break
